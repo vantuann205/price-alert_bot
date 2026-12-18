@@ -5,15 +5,12 @@
 [![Deploy on Render](https://img.shields.io/badge/Deploy-Render-46E3B7?logo=render&logoColor=black)](https://render.com/)
 [![License](https://img.shields.io/badge/License-Proprietary-lightgrey)](#license)
 
-A lightweight Telegram bot that monitors BTC, ETH, SUI, SOL, and HYPE spot prices and sends alerts when absolute round-number price levels are crossed.
+A lightweight Telegram bot that monitors BTC and ETH spot prices and sends alerts when absolute round-number price levels are crossed. BTC also gets engulfing-candle alerts.
 
 ## Alerts
 
 - BTC: alerts at every `$1,000` level (`$82,000`, `$83,000`, `$84,000`, ...).
 - ETH: alerts at every `$100` level.
-- SUI: alerts at every `$0.02` level.
-- SOL: alerts at every `$1` level.
-- HYPE: alerts at every `$1` level (`$88`, `$89`, `$90`, ...).
 - Levels are absolute and have no upper or lower limit.
 - A price landing exactly on a level does not alert; moving above or below it does.
 - Large price jumps generate one message for every crossed level.
