@@ -18,6 +18,7 @@ A lightweight Telegram bot that monitors BTC, ETH, SUI, SOL, and HYPE spot price
 - A price landing exactly on a level does not alert; moving above or below it does.
 - Large price jumps generate one message for every crossed level.
 - Failed Telegram sends are retried without repeating levels already delivered.
+- Closed BTC candles on TradingView `1h`, `4h`, and `1d` are checked for bullish and bearish engulfing. A forming candle is ignored. The first scan after deploy only records the current closed candle. Each later closed candle is sent once; a failed Telegram send is retried for that same candle.
 
 ## Requirements
 

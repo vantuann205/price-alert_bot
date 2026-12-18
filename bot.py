@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 
+import json
+import random
+import string
 import requests
 import time
 import schedule
@@ -8,6 +11,7 @@ import asyncio
 import sys
 from decimal import Decimal, ROUND_FLOOR
 from datetime import datetime, timezone, timedelta
+from websocket import create_connection
 from telegram import Bot, Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -34,11 +38,23 @@ SYMBOLS = {
     "HYPE": {"step": 1},
 }
 CHECK_INTERVAL = 30
+CANDLE_CHECK_INTERVAL = 60
+TV_SOCKET = "wss://data.tradingview.com/socket.io/websocket"
+TV_SYMBOLS = {
+    "BTC": "BINANCE:BTCUSDT",
+}
+TIMEFRAMES = {
+    "1h": {"tv": "60", "seconds": 3600},
+    "4h": {"tv": "240", "seconds": 14400},
+    "1d": {"tv": "1D", "seconds": 86400},
+}
 
 # Global state
 bot = Bot(token=BOT_TOKEN)
 price_state = {}
+candle_state = {}
 price_check_lock = threading.Lock()
+candle_check_lock = threading.Lock()
 is_running = True
 application = None
 
@@ -209,6 +225,208 @@ def build_alert_messages(
     return alerts
 
 
+def _tv_session(prefix):
+    suffix = "".join(random.choice(string.ascii_lowercase) for _ in range(12))
+    return f"{prefix}_{suffix}"
+
+
+def _pack_tv(payload):
+    return f"~m~{len(payload)}~m~{payload}"
+
+
+def _send_tv(ws, method, params):
+    message = json.dumps({"m": method, "p": params}, separators=(",", ":"))
+    ws.send(_pack_tv(message))
+
+
+def _unpack_tv(raw):
+    messages = []
+    index = 0
+    while raw.startswith("~m~", index):
+        index += 3
+        marker = raw.find("~m~", index)
+        if marker < 0:
+            break
+        length = int(raw[index:marker])
+        index = marker + 3
+        messages.append(raw[index:index + length])
+        index += length
+    return messages
+
+
+def _parse_tv_bars(payload):
+    """Return closed OHLC bars, oldest first. The newest bar is still forming."""
+    bars = []
+    for item in payload.get("s", []):
+        value = item.get("v") or []
+        if len(value) < 5:
+            continue
+        bars.append({
+            "time": int(value[0]),
+            "open": float(value[1]),
+            "high": float(value[2]),
+            "low": float(value[3]),
+            "close": float(value[4]),
+        })
+    if bars:
+        bars = bars[:-1]
+    return bars
+
+
+def _fetch_one_series(tv_symbol, resolution, timeout):
+    """One public chart socket allows a single series."""
+    ws = create_connection(
+        TV_SOCKET,
+        timeout=timeout,
+        header={"Origin": "https://www.tradingview.com"},
+    )
+    try:
+        ws.recv()
+        chart_session = _tv_session("cs")
+        _send_tv(ws, "set_auth_token", ["unauthorized_user_token"])
+        _send_tv(ws, "chart_create_session", [chart_session, ""])
+        resolve = json.dumps({
+            "symbol": tv_symbol,
+            "adjustment": "splits",
+            "session": "regular",
+        }, separators=(",", ":"))
+        _send_tv(ws, "resolve_symbol", [chart_session, "sym_0", f"={resolve}"])
+        _send_tv(ws, "create_series", [chart_session, "sds_0", "s1", "sym_0", resolution, 12])
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            raw = ws.recv()
+            if not raw:
+                continue
+            for message in _unpack_tv(raw):
+                if message.startswith("~h~"):
+                    ws.send(_pack_tv(message))
+                    continue
+                try:
+                    data = json.loads(message)
+                except json.JSONDecodeError:
+                    continue
+                if data.get("m") in {"symbol_error", "series_error", "critical_error"}:
+                    raise RuntimeError(f"TradingView {tv_symbol} {resolution}: {data.get('p')}")
+                if data.get("m") != "timescale_update":
+                    continue
+                payload = data.get("p", [{}, {}])[1].get("sds_0")
+                if payload:
+                    return _parse_tv_bars(payload)
+        raise TimeoutError(f"TradingView timeout for {tv_symbol} {resolution}")
+    finally:
+        ws.close()
+
+
+def fetch_closed_candles(timeout=20):
+    """Load recent closed candles from TradingView's public chart socket."""
+    candles = {}
+    errors = []
+    for symbol, tv_symbol in TV_SYMBOLS.items():
+        for label, config in TIMEFRAMES.items():
+            try:
+                candles[(symbol, label)] = _fetch_one_series(tv_symbol, config["tv"], timeout)
+            except Exception as exc:
+                errors.append(f"{symbol} {label}: {exc}")
+    if errors and not candles:
+        raise RuntimeError("; ".join(errors))
+    for error in errors:
+        print(f"⚠️ {error}")
+    return candles
+
+
+def detect_engulfing(first, second, third):
+    """Classify a three-candle engulfing pattern.
+
+    Two closed candles in one direction, then a third closed candle that
+    reverses and covers the body of the second candle. Strong means the
+    close also clears both previous candles. Weak means it only clears
+    the second candle.
+    """
+    def direction(candle):
+        if candle["close"] > candle["open"]:
+            return "up"
+        if candle["close"] < candle["open"]:
+            return "down"
+        return "flat"
+
+    first_dir = direction(first)
+    second_dir = direction(second)
+    third_dir = direction(third)
+    if first_dir == "down" and second_dir == "down" and third_dir == "up":
+        covers_body = third["open"] <= second["close"] and third["close"] >= second["open"]
+        clears_second = third["close"] > second["high"]
+        clears_both = clears_second and third["close"] > first["high"]
+        side = "bullish"
+        name = "Bullish Engulfing"
+        icon = "🟢"
+    elif first_dir == "up" and second_dir == "up" and third_dir == "down":
+        covers_body = third["open"] >= second["close"] and third["close"] <= second["open"]
+        clears_second = third["close"] < second["low"]
+        clears_both = clears_second and third["close"] < first["low"]
+        side = "bearish"
+        name = "Bearish Engulfing"
+        icon = "🔴"
+    else:
+        return None
+    if not covers_body or not clears_second:
+        return None
+    return {
+        "icon": icon,
+        "name": name,
+        "side": side,
+        "strength": "Strong" if clears_both else "Weak",
+    }
+
+
+def format_engulfing_message(symbol, pattern, timeframe, candle):
+    close_at = datetime.fromtimestamp(
+        candle["time"] + TIMEFRAMES[timeframe]["seconds"],
+        timezone(timedelta(hours=7)),
+    )
+    return (
+        f"{pattern['icon']} ({pattern['strength']}) {symbol} mô hình nến {pattern['name']}\n"
+        f"Khung: {timeframe}\n"
+        f"💰 Giá đóng: ${candle['close']:,.2f}\n"
+        f"🕐 {close_at.strftime('%d/%m/%Y %H:%M:%S')}"
+    )
+
+
+def check_candles_and_alert():
+    with candle_check_lock:
+        try:
+            candles = fetch_closed_candles()
+        except Exception as exc:
+            print(f"⚠️ Không lấy được nến TradingView: {exc}")
+            return
+
+        for (symbol, timeframe), closed in candles.items():
+            if not closed:
+                continue
+            key = (symbol, timeframe)
+            latest_time = closed[-1]["time"]
+            state = candle_state.get(key)
+            if state is None:
+                candle_state[key] = {"last_time": latest_time}
+                print(f"📌 Ghi nhận nến {symbol} {timeframe}, chưa gửi mô hình cũ")
+                continue
+
+            for index, candle in enumerate(closed):
+                if candle["time"] <= state["last_time"]:
+                    continue
+                pattern = None
+                if index >= 2:
+                    pattern = detect_engulfing(closed[index - 2], closed[index - 1], candle)
+                if pattern is None:
+                    state["last_time"] = candle["time"]
+                    continue
+                message = format_engulfing_message(symbol, pattern, timeframe, candle)
+                if not send_telegram_message(message):
+                    print(f"⚠️ Không gửi được nến {symbol} {timeframe}; sẽ gửi lại đúng nến này")
+                    return
+                state["last_time"] = candle["time"]
+                print(f"✅ Đã báo {pattern['strength']} {symbol} {timeframe}")
+
+
 def check_price_and_alert():
     with price_check_lock:
         for symbol, config in SYMBOLS.items():
@@ -285,6 +503,9 @@ def price_monitoring():
 
     check_price_and_alert()
     schedule.every(CHECK_INTERVAL).seconds.do(check_price_and_alert)
+    check_candles_and_alert()
+    schedule.every(CANDLE_CHECK_INTERVAL).seconds.do(check_candles_and_alert)
+    print("🕯️  Engulfing scan: BTC trên TradingView 1h, 4h, 1d sau khi nến đóng")
 
     # Self-ping to keep alive (every 10 minutes)
     def self_ping():

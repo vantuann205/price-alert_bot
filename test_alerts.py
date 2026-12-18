@@ -14,10 +14,14 @@ import bot
 class AlertTests(unittest.TestCase):
     def setUp(self):
         bot.price_state.clear()
+        bot.candle_state.clear()
 
     def test_no_real_telegram_token_in_source(self):
         source = Path("bot.py").read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"\d{8,}:[A-Za-z0-9_-]{30,}", source))
+
+    def test_engulfing_scan_is_btc_only(self):
+        self.assertEqual(list(bot.TV_SYMBOLS), ["BTC"])
 
     def test_all_requested_symbols_have_expected_steps(self):
         self.assertEqual(
@@ -131,6 +135,84 @@ class AlertTests(unittest.TestCase):
         self.assertIn("$117", sent[1])
         self.assertIn("$117", sent[2])
         self.assertNotIn("$118", sent[2])
+
+    def test_bullish_engulfing_strength_uses_previous_highs(self):
+        first = {"open": 100, "high": 101, "low": 90, "close": 92}
+        second = {"open": 95, "high": 96, "low": 80, "close": 82}
+        weak = {"open": 81, "high": 97, "low": 79, "close": 97}
+        strong = {"open": 81, "high": 110, "low": 79, "close": 105}
+        inside = {"open": 81, "high": 95.5, "low": 79, "close": 95.5}
+
+        self.assertEqual(bot.detect_engulfing(first, second, weak)["strength"], "Weak")
+        self.assertEqual(bot.detect_engulfing(first, second, strong)["strength"], "Strong")
+        self.assertIsNone(bot.detect_engulfing(first, second, inside))
+
+    def test_bearish_engulfing_mirrors_the_bullish_rule(self):
+        first = {"open": 80, "high": 92, "low": 79, "close": 90}
+        second = {"open": 88, "high": 100, "low": 87, "close": 98}
+        weak = {"open": 99, "high": 101, "low": 86, "close": 86}
+        strong = {"open": 99, "high": 101, "low": 70, "close": 75}
+
+        self.assertEqual(bot.detect_engulfing(first, second, weak)["name"], "Bearish Engulfing")
+        self.assertEqual(bot.detect_engulfing(first, second, weak)["strength"], "Weak")
+        self.assertEqual(bot.detect_engulfing(first, second, strong)["strength"], "Strong")
+
+    def test_engulfing_message_puts_strength_before_the_coin(self):
+        pattern = bot.detect_engulfing(
+            {"open": 100, "high": 101, "low": 90, "close": 92},
+            {"open": 95, "high": 96, "low": 80, "close": 82},
+            {"open": 81, "high": 110, "low": 79, "close": 84200},
+        )
+        message = bot.format_engulfing_message(
+            "BTC",
+            pattern,
+            "4h",
+            {"time": 1766073600, "close": 84200},
+        )
+        self.assertTrue(message.startswith("🟢 (Strong) BTC mô hình nến Bullish Engulfing\n"))
+        self.assertIn("Khung: 4h\n", message)
+        self.assertIn("💰 Giá đóng: $84,200.00\n", message)
+        self.assertNotIn("cây nến", message)
+
+    def test_first_candle_scan_records_without_sending(self):
+        candle = {"time": 100, "open": 1, "high": 2, "low": 0.5, "close": 1.5}
+        with patch.object(bot, "fetch_closed_candles", return_value={("BTC", "1h"): [candle] * 3}), patch.object(
+            bot, "send_telegram_message", return_value=True
+        ) as send:
+            bot.check_candles_and_alert()
+        send.assert_not_called()
+        self.assertEqual(bot.candle_state[("BTC", "1h")]["last_time"], 100)
+
+    def test_failed_candle_alert_is_retried_once(self):
+        closed = [
+            {"time": 1, "open": 100, "high": 101, "low": 90, "close": 92},
+            {"time": 2, "open": 95, "high": 96, "low": 80, "close": 82},
+            {"time": 3, "open": 81, "high": 110, "low": 79, "close": 105},
+        ]
+        bot.candle_state[("BTC", "4h")] = {"last_time": 2}
+        sent = []
+        results = iter([False, True])
+        with patch.object(bot, "fetch_closed_candles", return_value={("BTC", "4h"): closed}), patch.object(
+            bot,
+            "send_telegram_message",
+            side_effect=lambda message: sent.append(message) or next(results),
+        ):
+            bot.check_candles_and_alert()
+            self.assertEqual(bot.candle_state[("BTC", "4h")]["last_time"], 2)
+            bot.check_candles_and_alert()
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], sent[1])
+        self.assertIn("(Strong)", sent[0])
+        self.assertEqual(bot.candle_state[("BTC", "4h")]["last_time"], 3)
+
+    def test_forming_bar_is_dropped_before_pattern_checks(self):
+        self.assertEqual(
+            bot._parse_tv_bars({"s": [
+                {"v": [1, 1, 2, 0.5, 1.5]},
+                {"v": [2, 2, 3, 1, 2.5]},
+            ]}),
+            [{"time": 1, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5}],
+        )
 
     def test_delivery_check_stops_startup_when_chat_cannot_receive_messages(self):
         with patch.object(bot, "send_telegram_message_async", new=AsyncMock(return_value=False)):
