@@ -168,6 +168,7 @@ class AlertTests(unittest.TestCase):
         )
         self.assertTrue(message.startswith("🟢 (Strong) BTC mô hình nến Bullish Engulfing\n"))
         self.assertIn("Khung: 4h\n", message)
+        self.assertIn("Nến: ", message)
         self.assertIn("💰 Giá đóng: $84,200.00\n", message)
         self.assertNotIn("cây nến", message)
 

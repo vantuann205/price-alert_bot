@@ -376,13 +376,16 @@ def detect_engulfing(first, second, third):
 
 
 def format_engulfing_message(symbol, pattern, timeframe, candle):
+    tz = timezone(timedelta(hours=7))
+    open_at = datetime.fromtimestamp(candle["time"], tz)
     close_at = datetime.fromtimestamp(
         candle["time"] + TIMEFRAMES[timeframe]["seconds"],
-        timezone(timedelta(hours=7)),
+        tz,
     )
     return (
         f"{pattern['icon']} ({pattern['strength']}) {symbol} mô hình nến {pattern['name']}\n"
         f"Khung: {timeframe}\n"
+        f"Nến: {open_at.strftime('%H:%M')}–{close_at.strftime('%H:%M')}\n"
         f"💰 Giá đóng: ${candle['close']:,.2f}\n"
         f"🕐 {close_at.strftime('%d/%m/%Y %H:%M:%S')}"
     )
